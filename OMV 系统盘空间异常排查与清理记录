@@ -1,0 +1,96 @@
+OMV 系统盘空间异常排查与清理记录
+问题发现
+时间：2026-12-02
+环境：OpenMediaVault (OMV) 系统，系统盘为 110GB SSD（/dev/sda2）
+现象：df -h / 显示已用 76G，占用率 74%，远高于正常纯系统占用（5~8G）
+排查过程
+1. 全局扫描定位大目录
+使用 ncdu 交互式磁盘分析工具扫描根目录：
+
+BASH
+sudo apt install ncdu -y
+sudo ncdu -x /
+结果发现 /var 目录占用高达 77 GiB，其他目录（/usr, /etc, /boot 等）均正常。
+
+2. 深入 /var 目录
+进一步扫描 /var：
+
+BASH
+sudo du -sh /var/* | sort -rh | head -15
+或使用 ncdu /var，定位到 /var/lib/docker/containers 下某个容器目录异常庞大。
+
+3. 锁定具体文件
+BASH
+ls -lh /var/lib/docker/containers/9d3a6e3be2c0*
+输出显示：
+
+TEXT
+-rw-r----- 1 root root 56G 12月  2 21:12 9d3a6e3be2c0...-json.log
+该容器日志文件占用了 56 GiB。
+
+4. 确认容器身份
+BASH
+docker ps -a -s
+对应容器为 easytier（镜像 easytier/easytier:latest），其 SIZE 列显示 0B，说明日志大小未被 docker ps 统计。
+
+根本原因
+Docker 默认使用 json-file 日志驱动且无大小限制，easytier 容器持续输出大量日志，导致 *-json.log 文件无限增长，最终占满系统盘。
+
+解决方案
+1. 立即清空日志（不影响容器运行）
+BASH
+sudo truncate -s 0 /var/lib/docker/containers/9d3a6e3be2c03dcf420c2efd0d0e29792a689fdc240356733e3e465f1d24a8b6/9d3a6e3be2c03dcf420c2efd0d0e29792a689fdc240356733e3e465f1d24a8b6-json.log
+或批量清空所有大于 1G 的容器日志：
+
+BASH
+sudo find /var/lib/docker/containers/ -name "*-json.log" -size +1G -exec truncate -s 0 {} \;
+执行后 / 占用从 76G 降至约 20G。
+
+2. 配置 Docker 日志轮转（长期预防）
+全局配置（推荐）
+编辑 /etc/docker/daemon.json：
+
+JSON
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+重启 Docker 服务：
+
+BASH
+sudo systemctl restart docker
+注意：已存在的容器需重新创建才能应用新配置。
+
+单容器配置（立即生效）
+重建 easytier 容器并添加日志限制：
+
+BASH
+docker stop easytier
+docker rm easytier
+docker run -d \
+  --name easytier \
+  --restart unless-stopped \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
+  easytier/easytier:latest
+（需根据原容器配置补充其他参数，如网络、卷挂载等）
+
+3. 辅助清理
+删除已停止且不再使用的容器（如 ddns-go, lucky）
+执行 docker system prune -a 清理未使用资源
+预防措施
+所有持久化数据必须挂载到数据盘，系统盘仅存放操作系统。
+Docker 日志必须限制大小，通过 daemon.json 全局配置或 --log-opt 参数。
+定期巡检：
+每月检查磁盘占用：df -h /
+检查容器日志大小：sudo find /var/lib/docker/containers/ -name "*-json.log" -exec ls -lh {} \;
+监控告警：在 OMV 仪表板添加“文件系统”挂件，设置阈值提醒。
+使用 logrotate 管理非 Docker 日志（如系统日志）。
+总结
+本次故障源于 Docker 容器日志未加限制，导致单一日志文件膨胀至 56G。通过 ncdu 快速定位、truncate 安全清空，并配置日志轮转，系统盘空间恢复正常。后续需将日志限制作为容器部署的强制规范，避免类似问题复发。
+
+记录人：OMV 管理员
+日期：2026-12-02
